@@ -7,6 +7,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+### Added
+- `deploy --diff` shows how each file to upload differs from its copy on PythonAnywhere, as a unified diff, e.g. `deploy --dry-run --diff` to see what a dry run's unexpected changes are. `--diff PATHS` (comma-separated files, directories or patterns) diffs only those. Files new to PythonAnywhere show as all additions; binary files get one line. Without `--dry-run`, it shows the diffs, then deploys.
+- Shell completion for bash, zsh and fish, with a bash script for completing `uv run padeploy`.
+
+## [0.5.1] - 2026-11-09
+
+### Added
+- `deploy --diff` shows how each file to upload differs from its copy on PythonAnywhere, as a unified diff, e.g. `deploy --dry-run --diff` to see what a dry run's unexpected changes are. `--diff PATHS` (comma-separated files, directories or patterns) diffs only those. Files new to PythonAnywhere show as all additions; binary files get one line. Without `--dry-run`, it shows the diffs, then deploys.
+- Shell completion for bash, zsh and fish now offers the project's group names after `--with` and `--only`, the framework's included. The README's "Shell completion" section covers setup, including a bash script for completing `uv run padeploy`.
+
 ## [0.5.1] - 2026-11-09
 
 ### Changed

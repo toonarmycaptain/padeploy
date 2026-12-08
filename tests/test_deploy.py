@@ -20,7 +20,7 @@ from padeploy.deploy import (
     read_manifest,
     removed_files,
     server_commands,
-    server_hashes,
+    server_copies,
     server_types,
     upload_files,
     write_manifest,
@@ -222,7 +222,7 @@ def test_write_manifest_uploads_it_to_remote_dir() -> None:
     assert client.upload.mock_calls == [call(MANIFEST_PATH, dump_manifest(manifest))]
 
 
-def test_server_hashes_hashes_each_server_copy_leaving_out_missing_ones() -> None:
+def test_server_copies_hashes_each_copy_and_inspects_it_leaving_out_missing_and_none() -> None:
     copies = {"/home/x/site/app.py": b"app", "/home/x/site/static/a.css": b"css"}
 
     def get_file(path: str) -> bytes:
@@ -232,17 +232,23 @@ def test_server_hashes_hashes_each_server_copy_leaving_out_missing_ones() -> Non
 
     client = Mock()
     client.get_file.side_effect = get_file
-    assert server_hashes(client, CONFIG, ["app.py", "gone.py", "static/a.css"]) == {
-        "app.py": sha256(b"app").hexdigest(),
-        "static/a.css": sha256(b"css").hexdigest(),
-    }
+    files = ["app.py", "gone.py", "static/a.css"]
+
+    def inspect(path: str, content: bytes | None) -> str | None:
+        """The path and content, except for app.py."""
+        return None if path == "app.py" else f"{path}: {content!r}"
+
+    assert server_copies(client, CONFIG, files, inspect) == (
+        {"app.py": sha256(b"app").hexdigest(), "static/a.css": sha256(b"css").hexdigest()},
+        {"gone.py": "gone.py: None", "static/a.css": "static/a.css: b'css'"},
+    )
 
 
-def test_server_hashes_raises_api_errors_other_than_missing_files() -> None:
+def test_server_copies_raises_api_errors_other_than_missing_files() -> None:
     client = Mock()
     client.get_file.side_effect = PAError("Reading /home/x/site/app.py failed (500): boom")
     with pytest.raises(PAError, match="500"):
-        server_hashes(client, CONFIG, ["app.py"])
+        server_copies(client, CONFIG, ["app.py"])
 
 
 @pytest.mark.parametrize(

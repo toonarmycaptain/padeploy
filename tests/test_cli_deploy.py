@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -488,7 +490,7 @@ def test_deploy_verify_uploads_files_whose_server_copies_differ(
     write_manifest = Mock()
     monkeypatch.setattr(cli, "read_manifest", Mock(side_effect=[manifest]))
     monkeypatch.setattr(cli, "hash_files", Mock(return_value=HASHES))
-    monkeypatch.setattr(cli, "server_hashes", Mock(return_value=server))
+    monkeypatch.setattr(cli, "server_copies", Mock(return_value=(server, {})))
     monkeypatch.setattr(cli, "write_manifest", write_manifest)
     result = CliRunner().invoke(cli.main, ["deploy", "--verify", *args])
     assert (
@@ -500,22 +502,50 @@ def test_deploy_verify_uploads_files_whose_server_copies_differ(
     ) == expected
 
 
+def fake_server_copies(server: dict[str, bytes]) -> Mock:
+    """A ``server_copies`` stub for a server with these copies, by path, that calls ``inspect`` on
+    each as the real one does."""
+
+    def server_copies(
+        client: object,
+        config: object,
+        files: list[str],
+        inspect: Callable[[str, bytes | None], object] | None = None,
+    ) -> tuple[dict[str, str], dict[str, object]]:
+        """The hashes of ``files``' copies, and what ``inspect`` returns for each, as the real
+        one returns them."""
+        copies = {path: server.get(path) for path in files}
+        hashes = {path: sha256(c).hexdigest() for path, c in copies.items() if c is not None}
+        results = {path: inspect(path, c) for path, c in copies.items()} if inspect else {}
+        return hashes, {path: result for path, result in results.items() if result is not None}
+
+    return Mock(side_effect=server_copies)
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
         pytest.param([], [], id="not-without-verify"),
-        pytest.param(["--verify"], [(CONFIG, FILES)], id="verify"),
-        pytest.param(["--verify", "--dry-run"], [(CONFIG, FILES)], id="dry-run"),
+        pytest.param(["--verify"], [(FILES, False)], id="verify"),
+        pytest.param(["--verify", "--dry-run"], [(FILES, False)], id="dry-run"),
+        pytest.param(["--diff"], [(FILES, True)], id="diff"),
+        pytest.param(
+            ["--verify", "--diff", "static/"], [(FILES, True)], id="verify-diffs-as-it-downloads"
+        ),
+        pytest.param(
+            ["--verify", "--diff", "--dry-run"], [(FILES, True)], id="verify-and-diff-dry-run"
+        ),
     ],
 )
-def test_verify_compares_every_selected_file(
-    monkeypatch: pytest.MonkeyPatch, args: list[str], expected: list[tuple[object, ...]]
+def test_server_copies_download_once_diffing_as_they_arrive(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], expected: list[tuple[list[str], bool]]
 ) -> None:
     patch_deploy(monkeypatch, FILES, [CSS_OK, APP_OK, DB_OK])
-    server_hashes = Mock(return_value={})
-    monkeypatch.setattr(cli, "server_hashes", server_hashes)
+    server_copies = fake_server_copies({})
+    monkeypatch.setattr(cli, "server_copies", server_copies)
     CliRunner().invoke(cli.main, ["deploy", *args])
-    assert [c.args[1:] for c in server_hashes.mock_calls] == expected
+    calls = [(c.args[2], c.args[3] is not None) for c in server_copies.mock_calls]
+    assert calls == expected  # (files downloaded, whether they're diffed)
 
 
 COPYING = ", copying them to /project/deleted_from_pa/T\n"
@@ -1027,4 +1057,88 @@ def test_deploy_prints_include_warnings(monkeypatch: pytest.MonkeyPatch, args: l
     assert (include_warnings.mock_calls, result.stderr) == (
         [call(CONFIG, ("a.svg",), ())],
         "Warning: INCLUDE pattern 'a.svg' matches nothing\n",
+    )
+
+
+WOULD_UPLOAD_2 = "Would upload 2 file(s) to /home/arthur/arthur:\n  static/\n    a.css\n  app.py\n"
+CSS_DIFF = (
+    "\n--- PythonAnywhere: static/a.css\n+++ local: static/a.css\n@@ -1 +1 @@\n-a {}\n+b {}\n"
+)
+APP_SAME = "\napp.py: same as on PythonAnywhere\n"
+DIFFING_1 = "Diffing 1 file(s) against their copies in /home/arthur/arthur\n"
+DIFFING_2 = "Diffing 2 file(s) against their copies in /home/arthur/arthur\n"
+
+
+# static/a.css differs from its server copy; app.py matches its copy.
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        pytest.param(
+            ["--dry-run", "--diff"],
+            (WOULD_UPLOAD_2 + DIFFING_2 + CSS_DIFF + APP_SAME, ""),
+            id="every-file-to-upload",
+        ),
+        pytest.param(
+            ["--dry-run", "--diff", "static/a.css"],
+            (WOULD_UPLOAD_2 + DIFFING_1 + CSS_DIFF, ""),
+            id="named-file",
+        ),
+        pytest.param(
+            ["--dry-run", "--diff", "static"],
+            (WOULD_UPLOAD_2 + DIFFING_1 + CSS_DIFF, ""),
+            id="directory-without-a-slash",
+        ),
+        pytest.param(
+            ["--dry-run", "--diff", "*.py,nope.py"],
+            (
+                WOULD_UPLOAD_2 + DIFFING_1 + APP_SAME,
+                "Warning: --diff nope.py: not among the files to upload\n",
+            ),
+            id="pattern-and-a-path-matching-nothing",
+        ),
+        pytest.param(
+            ["--diff"],
+            (
+                DIFFING_2
+                + CSS_DIFF
+                + APP_SAME
+                + "Uploading 2 file(s) to /home/arthur/arthur\n  static/\n    a.css  OK\n"
+                "  app.py  OK\n" + RELOADED,
+                "",
+            ),
+            id="deploy-diffs-before-uploading",
+        ),
+        pytest.param(
+            ["--dry-run", "--verify", "--diff", "static"],
+            (
+                "Comparing 2 file(s) with their copies in /home/arthur/arthur\n"
+                + WOULD_UPLOAD_2
+                + DIFFING_1
+                + CSS_DIFF,
+                "",
+            ),
+            id="verify-diffs-as-it-downloads",
+        ),
+    ],
+)
+def test_deploy_diff_shows_how_files_to_upload_differ_from_the_servers_copies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, args: list[str], expected: tuple[str, str]
+) -> None:
+    (tmp_path / "static").mkdir()
+    (tmp_path / "static/a.css").write_bytes(b"b {}\n")
+    (tmp_path / "app.py").write_bytes(b"app\n")
+    config = parse_config({"USER": "arthur", "REMOTE_DIR": "/home/arthur/arthur"}, tmp_path)
+    patch_deploy(monkeypatch, ["app.py", "static/a.css"], [CSS_OK, APP_OK], config=config)
+    server = {"static/a.css": b"a {}\n", "app.py": b"app\n"}
+    monkeypatch.setattr(cli, "server_copies", fake_server_copies(server))
+    result = CliRunner().invoke(cli.main, ["deploy", *args])
+    assert (result.stdout, result.stderr) == expected
+
+
+def test_dry_run_diff_without_an_api_token_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_deploy(monkeypatch, token=MissingTokenError("padeploy needs API_TOKEN"))
+    result = CliRunner().invoke(cli.main, ["deploy", "--dry-run", "--diff"])
+    assert result.stderr == (
+        NO_MANIFEST
+        + "Warning: without API_TOKEN, a dry run can't download the server's copies to diff.\n"
     )

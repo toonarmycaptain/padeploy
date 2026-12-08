@@ -88,19 +88,35 @@ def write_manifest(client: PAClient, config: Config, manifest: Manifest) -> None
     client.upload(f"{config.remote_dir}/{MANIFEST_FILE}", dump_manifest(manifest))
 
 
-def server_hashes(client: PAClient, config: Config, files: Sequence[str]) -> dict[str, str]:
+def server_copies[R](
+    client: PAClient,
+    config: Config,
+    files: Sequence[str],
+    inspect: Callable[[str, bytes | None], R | None] | None = None,
+) -> tuple[dict[str, str], dict[str, R]]:
     """The sha256 hex digest of each of ``files``' copies under ``REMOTE_DIR``, leaving out any
-    that aren't there. Downloads ``THREADS`` at a time."""
+    that aren't there, and what ``inspect`` returns for each copy (None if it isn't there),
+    leaving out None. Downloads ``THREADS`` at a time; ``inspect`` runs as each copy arrives, so
+    no copy is kept."""
 
-    def server_hash(path: str) -> str | None:
-        """The sha256 hex digest of ``path``'s server copy, or None if it isn't there."""
+    def server_copy(path: str) -> tuple[str | None, R | None]:
+        """The digest of ``path``'s server copy (None if it isn't there) and what ``inspect``
+        returns for it."""
         try:
-            return hashlib.sha256(client.get_file(f"{config.remote_dir}/{path}")).hexdigest()
+            content: bytes | None = client.get_file(f"{config.remote_dir}/{path}")
         except NotFoundError:
-            return None
+            content = None
+        digest = None if content is None else hashlib.sha256(content).hexdigest()
+        return digest, inspect(path, content) if inspect else None
 
-    digests = _map_in_threads(server_hash, files)
-    return {path: digest for path, digest in digests if digest is not None}
+    hashes: dict[str, str] = {}
+    results: dict[str, R] = {}
+    for path, (digest, result) in _map_in_threads(server_copy, files):
+        if digest is not None:
+            hashes[path] = digest
+        if result is not None:
+            results[path] = result
+    return hashes, results
 
 
 def upload_files(

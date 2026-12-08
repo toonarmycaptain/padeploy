@@ -16,8 +16,10 @@ uv run padeploy deploy
 ```
 
 Uploads the project's files (see [Choosing files](#choosing-files)) to the same paths under
-`REMOTE_DIR`, then reloads the web app. Files you've deleted locally stay on the server. If any
-upload fails, padeploy exits non-zero without reloading.
+`REMOTE_DIR`, then reloads the web app. It skips files unchanged since the last deploy, which it
+records in `.padeploy-manifest.json` in `REMOTE_DIR`. It reloads even when nothing changed, so
+running it again retries a failed reload. If any upload fails, padeploy exits non-zero without
+reloading.
 
 | Option | |
 |---|---|
@@ -29,8 +31,25 @@ upload fails, padeploy exits non-zero without reloading.
 | `--code` | Same as `--only code`. |
 | `--include PATTERNS` | Comma-separated patterns, added to `INCLUDE`. Repeatable. |
 | `--exclude PATTERNS` | Comma-separated patterns, added to `EXCLUDE`. Repeatable. |
+| `--all-files` | Upload every selected file, even unchanged ones. |
+| `--verify` | Upload every selected file whose copy on PythonAnywhere differs, e.g. after editing files there. |
+| `--delete [PATHS]` | Delete files from the server that you've deleted locally; with `PATHS` (comma-separated files), exactly those. See below. |
+| `-y`, `--yes` | Delete without asking, e.g. in CI. |
+| `--diff [PATHS]` | Show how the files to upload differ from their copies on PythonAnywhere; with `PATHS` (comma-separated files, directories or patterns), only those. |
 | `--dry-run` | List the files without uploading them. |
 | `--no-reload` | Don't reload the web app after uploading. |
+
+With `API_TOKEN` set, `--dry-run` lists only the files a deploy would upload, and
+`--dry-run --diff` shows what it would change.
+
+`--delete` deletes files a deploy uploaded that you've since deleted locally, if the selection's
+patterns match them: `--code` never deletes static files, while `--changes`, `--staged` and
+`--since` don't narrow it. It never deletes opt-in groups' files, which are often untracked, like a
+database; name one to delete it, e.g. `--delete data.db`. `deploy` lists the files and asks first,
+copies each one to `BACKUP_DIR`, and deletes only after every upload succeeds.
+
+When `deploy` uploads pyproject.toml or uv.lock, it warns you to run `uv sync` on PythonAnywhere,
+then `padeploy reload`.
 
 ```bash
 uv run padeploy reload
@@ -104,6 +123,7 @@ override one or more values in CI via env vars.
 | `EXCLUDE` | Patterns `deploy` never uploads, added to the defaults. |
 | `GROUPS` | Named sets of patterns, for `--only` and `--with`. |
 | `MY_IP` | Your IP addresses or networks, comma-separated, for `traffic`. Not allowed in pyproject.toml. |
+| `BACKUP_DIR` | Where `deploy --delete` copies files before deleting them, a folder per deploy. Default: `deleted_from_pa` in the project, kept out of git. |
 
 `DOMAIN` is the web app's name on PythonAnywhere, not necessarily the hostname visitors use. Set it
 only when the web app is registered on PythonAnywhere under a custom domain.<br>
@@ -186,10 +206,41 @@ but isn't being uploaded.
 `deploy` also warns when it uploads migrations or static files. They need `python manage.py migrate`
 or `python manage.py collectstatic` run on PythonAnywhere, then `padeploy reload`.
 
+Before deleting a migration the server has applied, unapply it, e.g.
+`python manage.py migrate shop 0002`.
+
 ```toml
 [tool.padeploy]
 FRAMEWORK = "django"
 ```
+
+### Shell completion
+
+#### `padeploy`
+
+Run the command for your shell once, with the project's virtual environment activated:
+
+```shell
+# bash (requires the bash-completion package)
+mkdir -p ~/.local/share/bash-completion/completions
+_PADEPLOY_COMPLETE=bash_source padeploy > ~/.local/share/bash-completion/completions/padeploy
+# zsh: then add `source ~/.padeploy-complete.zsh` to ~/.zshrc
+_PADEPLOY_COMPLETE=zsh_source padeploy > ~/.padeploy-complete.zsh
+# fish
+_PADEPLOY_COMPLETE=fish_source padeploy > ~/.config/fish/completions/padeploy.fish
+```
+
+#### `uv run padeploy`
+
+uv's completion does not pass the arguments after `uv run padeploy` to padeploy. To enable in bash, install
+[`completion/uv.bash`](completion/uv.bash), which adds padeploy's completion to uv's. 
+
+```bash
+curl --create-dirs -o ~/.local/share/bash-completion/completions/uv \
+  https://raw.githubusercontent.com/toonarmycaptain/padeploy/publish/completion/uv.bash
+```
+
+Remove the file to restore uv's default completion.
 
 ## Development
 

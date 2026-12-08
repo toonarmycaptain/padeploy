@@ -32,11 +32,12 @@ from .deploy import (
     read_manifest,
     removed_files,
     server_commands,
-    server_hashes,
+    server_copies,
     server_types,
     upload_files,
     write_manifest,
 )
+from .diff import diff_lines
 from .expiry import describe, is_due
 from .manifest import Manifest, ManifestError, changed_files, hash_files
 from .selection import (
@@ -44,6 +45,7 @@ from .selection import (
     git_files,
     head_commit,
     include_warnings,
+    matches,
     select_files,
     skipped_commands,
     untracked_files,
@@ -93,6 +95,16 @@ def _load_config(verbose: bool) -> Config:
     return config
 
 
+def _complete_groups(ctx: click.Context, param: click.Parameter, incomplete: str) -> list[str]:
+    """For shell completion: the project's group names starting with ``incomplete``, or none
+    outside a project or on a config error."""
+    try:
+        groups = load_config().groups
+    except (ConfigError, OSError):
+        return []
+    return [name for name in groups if name.startswith(incomplete)]
+
+
 @main.command()
 @click.option(
     "--changes", is_flag=True, help="Only tracked files that differ from HEAD, staged or not."
@@ -100,9 +112,19 @@ def _load_config(verbose: bool) -> Config:
 @click.option("--staged", is_flag=True, help="Only staged files.")
 @click.option("--since", metavar="COMMIT", help="Only files changed between COMMIT and HEAD.")
 @click.option(
-    "--with", "with_groups", multiple=True, metavar="GROUP", help="Also deploy an opt-in group."
+    "--with",
+    "with_groups",
+    multiple=True,
+    metavar="GROUP",
+    shell_complete=_complete_groups,
+    help="Also deploy an opt-in group.",
 )
-@click.option("--only", metavar="GROUP", help="Only deploy this group, and any --with groups.")
+@click.option(
+    "--only",
+    metavar="GROUP",
+    shell_complete=_complete_groups,
+    help="Only deploy this group, and any --with groups.",
+)
 @click.option("--code", is_flag=True, help="Same as --only code.")
 @click.option(
     "--include", multiple=True, metavar="PATTERNS", help="Comma-separated; added to INCLUDE."
@@ -125,6 +147,15 @@ def _load_config(verbose: bool) -> Config:
     help="Delete files from the server that you've deleted locally; with PATHS (comma-separated),"
     " exactly those files. Asks first, and copies them to BACKUP_DIR.",
 )
+@click.option(
+    "--diff",
+    multiple=True,
+    is_flag=False,
+    flag_value="",
+    metavar="[PATHS]",
+    help="Show how the files to upload differ from the server's copies; with PATHS"
+    " (comma-separated files, directories or patterns), only those.",
+)
 @click.option("-y", "--yes", is_flag=True, help="Delete without asking, e.g. in CI.")
 @click.option("--dry-run", is_flag=True, help="List the files without uploading them.")
 @click.option("--no-reload", is_flag=True, help="Don't reload the web app after uploading.")
@@ -142,6 +173,7 @@ def deploy(
     all_files: bool,
     verify: bool,
     delete: tuple[str, ...],
+    diff: tuple[str, ...],
     yes: bool,
     dry_run: bool,
     no_reload: bool,
@@ -157,6 +189,7 @@ def deploy(
     include_patterns = check_patterns("--include", _split(include), config.project_dir)
     exclude_patterns = check_patterns("--exclude", _split(exclude), config.project_dir)
     named = _delete_paths(delete, config.project_dir)
+    diff_patterns = _diff_patterns(diff, config.project_dir)
     only_group = "code" if code else only
     files = select_files(
         config,
@@ -203,9 +236,9 @@ def deploy(
     if not files and not removed and not named:
         click.echo("No files to deploy.")
     elif dry_run:
-        _dry_run(config, files, all_files, verify, removed, named)
+        _dry_run(config, files, all_files, verify, removed, named, diff_patterns)
     else:
-        _deploy(config, files, all_files, verify, no_reload, removed, named, yes)
+        _deploy(config, files, all_files, verify, no_reload, removed, named, yes, diff_patterns)
 
 
 def _delete_paths(values: tuple[str, ...], project_dir: Path) -> tuple[str, ...]:
@@ -222,6 +255,19 @@ def _delete_paths(values: tuple[str, ...], project_dir: Path) -> tuple[str, ...]
                 f"--delete takes file paths, not patterns or directories, got '{path}'"
             )
     return paths
+
+
+def _diff_patterns(values: tuple[str, ...], project_dir: Path) -> tuple[str, ...] | None:
+    """The patterns given with ``--diff``, relative to the project, a local directory's with a
+    trailing ``/``; an empty tuple for a bare ``--diff`` (every file), None without it."""
+    if not values:
+        return None
+    if "" in values:
+        return ()
+    return tuple(
+        f"{path}/" if not path.endswith("/") and (project_dir / path).is_dir() else path
+        for path in check_patterns("--diff", _split(values), project_dir)
+    )
 
 
 def _on_server(client: PAClient, config: Config, named: Sequence[str]) -> list[str]:
@@ -246,12 +292,14 @@ def _dry_run(
     verify: bool,
     removed: Callable[[Manifest], list[str]] | None,
     named: Sequence[str],
+    diff: tuple[str, ...] | None,
 ) -> None:
     """List the files a deploy would upload, and those it would delete: the ``named`` ones, and
-    those ``removed`` finds.
+    those ``removed`` finds. With ``diff``, show how the files to upload differ from the server's
+    copies.
 
-    It reads the manifest, compares the server's copies for ``verify``, and checks the ``named``
-    files are on the server, only if ``API_TOKEN`` is set, and never prompts for it.
+    It reads the manifest, compares the server's copies for ``verify`` and ``diff``, and checks the
+    ``named`` files are on the server, only if ``API_TOKEN`` is set, and never prompts for it.
     """
     client = _client_if_token(config)
     manifest = (
@@ -259,11 +307,14 @@ def _dry_run(
     )
     present = _on_server(client, config, named) if client and named else list(named)
     notes: dict[str, str] = {}
+    diffs = None  # the diffs --verify made, if any
     if all_files:
         to_upload = files
     elif client and manifest is not None:
-        baseline, notes = (
-            _verify(client, config, files, manifest) if verify and files else (manifest, {})
+        baseline, notes, diffs = (
+            _verify(client, config, files, manifest, _differ(config, files, diff))
+            if verify and files
+            else (manifest, {}, None)
         )
         to_upload = _skip_unchanged(files, hash_files(config.project_dir, files), baseline)
     elif verify:
@@ -285,6 +336,13 @@ def _dry_run(
         _echo_tree(to_upload, notes)
     else:
         click.echo("No files to upload.")
+    if diff is not None and client:
+        _diff(client, config, to_upload, diff, diffs)
+    elif diff is not None:
+        click.echo(
+            "Warning: without API_TOKEN, a dry run can't download the server's copies to diff.",
+            err=True,
+        )
     if removed and manifest is None:
         click.echo(
             "Warning: without API_TOKEN, a dry run can't list the files --delete would remove.",
@@ -307,20 +365,26 @@ def _deploy(
     removed: Callable[[Manifest], list[str]] | None,
     named: Sequence[str],
     yes: bool,
+    diff: tuple[str, ...] | None,
 ) -> None:
     """Upload the ``files`` that changed since the last deploy (all of them with ``all_files``,
     those whose server copies differ with ``verify``), delete the ``named`` files and those
-    ``removed`` finds (asking first, unless ``yes``), then reload the web app."""
+    ``removed`` finds (asking first, unless ``yes``), then reload the web app. With ``diff``, first
+    show how the files to upload differ from the server's copies."""
     client = PAClient(config.user, _token(config.project_dir), config.host)
     manifest = _read_manifest(client, config, verify)
     present = _on_server(client, config, named) if named else []  # checked before changing anything
     hashes = hash_files(config.project_dir, files)
-    baseline, notes = (
-        _verify(client, config, files, manifest) if verify and files else (manifest, {})
+    baseline, notes, diffs = (
+        _verify(client, config, files, manifest, _differ(config, files, diff))
+        if verify and files
+        else (manifest, {}, None)
     )
     to_upload = files if all_files else _skip_unchanged(files, hashes, baseline)
     found = removed(manifest) if removed else []
     to_delete = [*found, *(path for path in present if path not in found)]
+    if diff is not None:
+        _diff(client, config, to_upload, diff, diffs)
     if to_delete and not yes:
         _confirm_delete(config, to_delete)
     uploaded = _upload(client, config, to_upload, notes) if to_upload else []
@@ -358,12 +422,17 @@ def _read_manifest(client: PAClient, config: Config, verify: bool = False) -> Ma
 
 
 def _verify(
-    client: PAClient, config: Config, files: list[str], manifest: Manifest
-) -> tuple[Manifest, dict[str, str]]:
+    client: PAClient,
+    config: Config,
+    files: list[str],
+    manifest: Manifest,
+    differ: Callable[[str, bytes | None], list[str] | None] | None,
+) -> tuple[Manifest, dict[str, str], dict[str, list[str]] | None]:
     """Compare ``files`` with their server copies. Return the ``manifest`` with the copies' real
-    hashes for those files, and a note for each copy changed or missing since it was written."""
+    hashes for those files, a note for each copy changed or missing since it was written, and,
+    with a ``differ`` (see ``_differ``), its diffs, so the copies download only once."""
     click.echo(f"Comparing {len(files)} file(s) with their copies in {config.remote_dir}")
-    found = server_hashes(client, config, files)
+    found, diffs = server_copies(client, config, files, differ)
     selected = set(files)
     others = {path: digest for path, digest in manifest.files.items() if path not in selected}
     notes = {
@@ -371,7 +440,7 @@ def _verify(
         for path in files
         if path in manifest.files and found.get(path) != manifest.files[path]
     }
-    return Manifest({**others, **found}, manifest.commit), notes
+    return Manifest({**others, **found}, manifest.commit), notes, diffs if differ else None
 
 
 def _skip_unchanged(files: list[str], hashes: dict[str, str], manifest: Manifest) -> list[str]:
@@ -383,6 +452,71 @@ def _skip_unchanged(files: list[str], hashes: dict[str, str], manifest: Manifest
             logger.debug(f"Unchanged: {path}")
         click.echo(f"Skipping {len(unchanged)} unchanged file(s)")
     return changed
+
+
+DIFF_COLOURS = {"@": "cyan", "+": "green", "-": "red"}  # by a diff line's first character
+
+
+def _diff_candidates(files: list[str], patterns: tuple[str, ...]) -> list[str]:
+    """The ``files`` that ``patterns`` match, or all of them if there are no patterns."""
+    return [path for path in files if not patterns or matches(path, patterns)]
+
+
+def _file_diff(config: Config, path: str, server: bytes | None) -> list[str]:
+    """The lines showing how ``path`` differs from its server copy (None if it isn't there)."""
+    try:
+        local = (config.project_dir / path).read_bytes()
+    except OSError as e:
+        return [f"Can't read {path}: {e.strerror or e}"]
+    return diff_lines(path, server, local) or [f"{path}: same as on PythonAnywhere"]
+
+
+def _differ(
+    config: Config, files: list[str], patterns: tuple[str, ...] | None
+) -> Callable[[str, bytes | None], list[str] | None] | None:
+    """For ``_verify`` to diff each server copy as it arrives: a function giving the diff of each
+    of ``files`` that ``--diff`` could show, and None for the rest. None without ``--diff``."""
+    if patterns is None:
+        return None
+    candidates = set(_diff_candidates(files, patterns))
+
+    def diff_of(path: str, server: bytes | None) -> list[str] | None:
+        """``path``'s diff, if ``--diff`` could show it."""
+        return _file_diff(config, path, server) if path in candidates else None
+
+    return diff_of
+
+
+def _diff(
+    client: PAClient,
+    config: Config,
+    files: list[str],
+    patterns: tuple[str, ...],
+    diffs: Mapping[str, list[str]] | None,
+) -> None:
+    """Print how each of ``files`` that ``patterns`` match (every one, if there are none) differs
+    from its server copy, in tree order. Warn about patterns that match none of them.
+
+    ``diffs`` are the diffs if ``--verify`` already made them; if None, they're made here.
+    """
+    for pattern in patterns:
+        if not any(matches(path, [pattern]) for path in files):
+            click.echo(f"Warning: --diff {pattern}: not among the files to upload", err=True)
+    chosen = _diff_candidates(files, patterns)
+    if not chosen:
+        return
+    click.echo(f"Diffing {len(chosen)} file(s) against their copies in {config.remote_dir}")
+    if diffs is None:
+        _, diffs = server_copies(client, config, chosen, partial(_file_diff, config))
+    for path in [line.path for line in file_tree(chosen) if line.path is not None]:
+        lines = diffs[path]
+        is_diff = lines[0].startswith("--- ")
+        click.echo()  # a blank line before each file
+        for i, line in enumerate(lines):
+            if is_diff and i < 2:
+                click.secho(line, bold=True)
+            else:
+                click.secho(line, fg=DIFF_COLOURS.get(line[:1]) if is_diff else None)
 
 
 def _label(line: TreeLine, notes: Mapping[str, str] | None) -> str:
