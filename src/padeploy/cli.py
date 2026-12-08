@@ -95,6 +95,16 @@ def _load_config(verbose: bool) -> Config:
     return config
 
 
+def _complete_groups(ctx: click.Context, param: click.Parameter, incomplete: str) -> list[str]:
+    """For shell completion: the project's group names starting with ``incomplete``, or none
+    outside a project or on a config error."""
+    try:
+        groups = load_config().groups
+    except (ConfigError, OSError):
+        return []
+    return [name for name in groups if name.startswith(incomplete)]
+
+
 @main.command()
 @click.option(
     "--changes", is_flag=True, help="Only tracked files that differ from HEAD, staged or not."
@@ -102,9 +112,19 @@ def _load_config(verbose: bool) -> Config:
 @click.option("--staged", is_flag=True, help="Only staged files.")
 @click.option("--since", metavar="COMMIT", help="Only files changed between COMMIT and HEAD.")
 @click.option(
-    "--with", "with_groups", multiple=True, metavar="GROUP", help="Also deploy an opt-in group."
+    "--with",
+    "with_groups",
+    multiple=True,
+    metavar="GROUP",
+    shell_complete=_complete_groups,
+    help="Also deploy an opt-in group.",
 )
-@click.option("--only", metavar="GROUP", help="Only deploy this group, and any --with groups.")
+@click.option(
+    "--only",
+    metavar="GROUP",
+    shell_complete=_complete_groups,
+    help="Only deploy this group, and any --with groups.",
+)
 @click.option("--code", is_flag=True, help="Same as --only code.")
 @click.option(
     "--include", multiple=True, metavar="PATTERNS", help="Comma-separated; added to INCLUDE."
