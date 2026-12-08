@@ -7,6 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `deploy --diff` shows how each file to upload differs from its copy on PythonAnywhere, as a unified diff, e.g. `deploy --dry-run --diff` to see what a dry run's unexpected changes are. `--diff PATHS` (comma-separated files, directories or patterns) diffs only those. Files new to PythonAnywhere show as all additions; binary files get one line. Without `--dry-run`, it shows the diffs, then deploys.
+
 ## [0.5.1] - 2026-11-09
 
 ### Changed
